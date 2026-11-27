@@ -1,6 +1,12 @@
 # Third-party notices
 
-This pack is distributed under the S-Lab License 1.0 (see `LICENSE`), the license of GIMM-VFI, which permits non-commercial use only. The model code is a reimplementation derived from the projects below.
+This pack is distributed under the S-Lab License 1.0 (see `LICENSE`), the license of GIMM-VFI, which permits non-commercial use only. The BiM-VFI part is additionally limited to research and education, as below. The model code is a reimplementation derived from the projects below.
+
+## BiM-VFI — https://github.com/KAIST-VICLab/BiM-VFI
+
+- `bim_vfi/model.py` reimplements the BiM-VFI inference path; `scripts/convert_bim_vfi.py` converts its checkpoint.
+- From the BiM-VFI README: "The source codes including the checkpoint can be freely used for research and education only. Any commercial use should get formal permission from the principal investigator (Prof. Munchurl Kim, mkimee@kaist.ac.kr)."
+- The `cost_volumes` function is an independent PyTorch implementation of the correlation that BiM-VFI computes with a cupy CUDA kernel, and shares no code with it.
 
 ## GIMM-VFI — https://github.com/GSeanCDAT/GIMM-VFI
 

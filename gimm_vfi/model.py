@@ -8,6 +8,7 @@ import torch.nn.functional as F
 import comfy.model_management
 import comfy.ops
 
+from ..common import PReLU
 from .raft import RAFT, coords_grid, corr_lookup, corr_pyramids
 
 ops = comfy.ops.disable_weight_init
@@ -44,11 +45,6 @@ def splat(x, flow):
             index = py.clamp(0, H - 1).long() * W + px.clamp(0, W - 1).long() + offset
             out.index_add_(0, index.reshape(-1), (x * weight.unsqueeze(-1)).reshape(-1, C))
     return out.reshape(B, H, W, C).permute(0, 3, 1, 2)
-
-
-class PReLU(nn.PReLU):
-    def forward(self, x):
-        return F.prelu(x, comfy.model_management.cast_to(self.weight, x.dtype, x.device))
 
 
 def convrelu(in_ch, out_ch, kernel_size=3, padding=1, device=None, dtype=None, operations=ops):

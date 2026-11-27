@@ -1,7 +1,7 @@
 [project]
 name = "pck-vfi"
-version = "1.1.0"
-description = "Native GIMM-VFI video frame interpolation: pure PyTorch, no cupy or extra dependencies, fp16, low VRAM support. Non-commercial license."
+version = "1.2.0"
+description = "Native GIMM-VFI and BiM-VFI video frame interpolation: pure PyTorch, no cupy or extra dependencies, fp16, low VRAM support. Non-commercial license."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
@@ -17,4 +17,4 @@ Documentation = "https://github.com/PineCookie/ComfyUI-PCK-VFI#readme"
 
 [tool.comfy]
 PublisherId = "pinecookie"
-DisplayName = "PCK VFI — Native GIMM-VFI Frame Interpolation"
+DisplayName = "PCK VFI — Native GIMM-VFI and BiM-VFI Frame Interpolation"
