@@ -2,6 +2,8 @@
 
 Video frame interpolation nodes for ComfyUI. Currently implements [GIMM-VFI](https://github.com/GSeanCDAT/GIMM-VFI) (RAFT variant) natively: pure PyTorch, no cupy, no extra dependencies.
 
+**Non-commercial use only.** The model code is derived from GIMM-VFI and inherits its S-Lab License 1.0. See [License](#license).
+
 ## Nodes
 
 - **Load GIMM-VFI Model**: loads a `gimmvfi_r_*` checkpoint from `models/interpolation/gimm-vfi`.
@@ -17,9 +19,9 @@ The flow estimator fine-tuned with GIMM-VFI is bundled in that checkpoint and is
 ## Notes
 
 - Runs in fp16 where ComfyUI considers it safe, with flow, warping and correlation math kept in float32.
-- Works on any torch device and with ComfyUI's low VRAM modes.
-- Memory is dominated by the all-pairs correlation volume, which grows with the square of the flow resolution: roughly 5.5 GB at 720p and 9 GB at 1080p with `flow_scale` 1.0 (automatically reduced to ~0.8 on a 16 GB card), 2.8 GB at 1080p with `flow_scale` 0.5.
+- Works with ComfyUI's low VRAM modes and on CPU. Only tested on an NVIDIA GPU and CPU.
+- Memory is dominated by the all-pairs correlation volume, which grows with the square of the flow resolution. As a rough guide from one test clip on a 16 GB card in fp16: about 5.5 GB at 720p with `flow_scale` 1.0, about 3 GB at 1080p with `flow_scale` 0.5, and about 9 GB at 1080p with `flow_scale` 1.0 (where it was automatically reduced to about 0.8).
 
 ## License
 
-The model code is derived from GIMM-VFI and is under the S-Lab License 1.0 (non-commercial), see `LICENSE`. RAFT is BSD 3-Clause.
+S-Lab License 1.0, see `LICENSE`: redistribution and use are permitted for non-commercial purposes only; contact the GIMM-VFI authors for commercial use. Notices for GIMM-VFI, AMT (CC BY-NC 4.0) and RAFT (BSD 3-Clause) are in `THIRD_PARTY_NOTICES.md`.
