@@ -106,6 +106,8 @@ class GIMMVFIInterpolate(io.ComfyNode):
                 io.Int.Input("multiplier", default=2, min=2, max=64),
                 io.Float.Input("flow_scale", default=1.0, min=0.1, max=1.0, step=0.05,
                                tooltip="Resolution scale used for motion estimation, frames are always synthesized at full resolution. Lower is much faster and lighter on memory for a small quality loss, e.g. 0.5 for 1080p. Lowered automatically when a frame pair would not fit in memory."),
+                io.Boolean.Input("torch_compile", default=False, advanced=True,
+                                 tooltip="Compile the model with torch.compile (needs Triton). About 25-30% faster, but the first run at each new resolution spends 30-90 s compiling, so it only pays off for long clips."),
             ],
             outputs=[
                 io.Image.Output(),
@@ -113,7 +115,7 @@ class GIMMVFIInterpolate(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, images, multiplier, flow_scale) -> io.NodeOutput:
+    def execute(cls, model, images, multiplier, flow_scale, torch_compile=False) -> io.NodeOutput:
         num_frames, H, W = images.shape[:3]
         if num_frames < 2:
             return io.NodeOutput(images)
@@ -155,15 +157,19 @@ class GIMMVFIInterpolate(io.ComfyNode):
         result = torch.empty((total_pairs * multiplier + 1, H, W, 3), dtype=model_management.intermediate_dtype(), device=model_management.intermediate_device())
         result[0] = images[0]
         out_idx = 1
+        encode_pair, synthesize = gimm.encode_pair, gimm.forward
+        if torch_compile:
+            encode_pair = torch.compile(encode_pair, dynamic=False)
+            synthesize = torch.compile(synthesize, dynamic=False)
 
         try:
             # frame features are shared by the two pairs a frame belongs to
             full0, enc0 = prepare_frame(0)
             for i in range(total_pairs):
                 full1, enc1 = prepare_frame(i + 1)
-                pair = gimm.encode_pair(enc0, enc1)
+                pair = encode_pair(enc0, enc1)
                 for t in timesteps:
-                    result[out_idx] = gimm(enc0, enc1, pair, t, full0, full1)[0, :, :H, :W].movedim(0, -1)
+                    result[out_idx] = synthesize(enc0, enc1, pair, t, full0, full1)[0, :, :H, :W].movedim(0, -1)
                     out_idx += 1
                     pbar.update(1)
                     tqdm_bar.update(1)

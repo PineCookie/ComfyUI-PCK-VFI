@@ -9,6 +9,7 @@ Video frame interpolation nodes for ComfyUI. Currently implements [GIMM-VFI](htt
 - **Load GIMM-VFI Model**: loads a `gimmvfi_r_*` checkpoint from `models/interpolation/gimm-vfi`.
 - **GIMM-VFI Interpolate**: inserts `multiplier - 1` frames between every pair of input frames.
   - `flow_scale`: resolution scale for motion estimation. Frames are always synthesized at full resolution. Lower values are much faster and use far less memory for a small quality loss (e.g. 0.5 for 1080p). It is lowered automatically when a frame pair would not fit in memory.
+  - `torch_compile` (advanced, off by default): compiles the model with `torch.compile` (needs Triton). About 25-30% faster, but the first run at each new resolution spends 30-90 s compiling, so it only pays off for long clips.
 
 ## Model
 
