@@ -1,0 +1,153 @@
+import logging
+import os
+
+import torch
+import torch.nn.functional as F
+from tqdm import tqdm
+from typing_extensions import override
+
+import comfy.model_patcher
+import comfy.storage
+import comfy.utils
+import folder_paths
+from comfy import model_management
+from comfy.ldm.common_dit import pad_to_patch_size
+from comfy_api.latest import ComfyExtension, io
+
+from .gimm_vfi.model import GIMMVFI
+
+folder_paths.folder_names_and_paths["gimm_vfi"] = ([os.path.join(folder_paths.models_dir, "interpolation", "gimm-vfi")], folder_paths.supported_pt_extensions)
+
+GIMMVFIModel = io.Custom("GIMM_VFI_MODEL")
+
+
+class GIMMVFILoader(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="GIMMVFILoaderPCK",
+            display_name="Load GIMM-VFI Model",
+            category="PCK-VFI",
+            inputs=[
+                io.Combo.Input("model_name", options=folder_paths.get_filename_list("gimm_vfi"),
+                               tooltip="GIMM-VFI-R checkpoint (gimmvfi_r_*) from models/interpolation/gimm-vfi. The flow estimator bundled in the checkpoint is used, no separate RAFT file is needed."),
+            ],
+            outputs=[
+                GIMMVFIModel.Output(),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, model_name) -> io.NodeOutput:
+        model_path = folder_paths.get_full_path_or_raise("gimm_vfi", model_name)
+        sd = comfy.utils.load_torch_file(model_path, safe_load=True)
+        if "amt_fproj.weight" not in sd:
+            raise ValueError("Not a GIMM-VFI-R checkpoint. Only the RAFT variant (gimmvfi_r_*) is supported.")
+        # each downsample norm is stored a second time under norm3
+        sd = {k: v for k, v in sd.items() if ".norm3." not in k}
+
+        model = GIMMVFI()
+        model.load_state_dict(sd)
+        dtype = torch.float16 if model_management.should_use_fp16(model_management.get_torch_device()) else torch.float32
+        model.eval().to(dtype)
+        patcher = comfy.model_patcher.CoreModelPatcher(
+            model,
+            load_device=model_management.get_torch_device(),
+            offload_device=model_management.unet_offload_device(),
+            fast_disk=comfy.storage.state_dict_fast_disk(sd),
+        )
+        return io.NodeOutput(patcher)
+
+
+class GIMMVFIInterpolate(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="GIMMVFIInterpolatePCK",
+            display_name="GIMM-VFI Interpolate",
+            category="PCK-VFI",
+            search_aliases=["gimm", "frame interpolation", "slow motion", "interpolate frames", "vfi"],
+            inputs=[
+                GIMMVFIModel.Input("model"),
+                io.Image.Input("images"),
+                io.Int.Input("multiplier", default=2, min=2, max=64),
+                io.Float.Input("flow_scale", default=1.0, min=0.1, max=1.0, step=0.05,
+                               tooltip="Resolution scale used for motion estimation, frames are always synthesized at full resolution. Lower is much faster and lighter on memory for a small quality loss, e.g. 0.5 for 1080p. Lowered automatically when a frame pair would not fit in memory."),
+            ],
+            outputs=[
+                io.Image.Output(),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, model, images, multiplier, flow_scale) -> io.NodeOutput:
+        num_frames, H, W = images.shape[:3]
+        if num_frames < 2:
+            return io.NodeOutput(images)
+
+        device = model.load_device
+        dtype = model.model_dtype()
+        gimm = model.model
+
+        pad_h, pad_w = -(-H // 32) * 32, -(-W // 32) * 32
+        # the correlation volume grows with the square of the flow resolution, shrink it until a pair fits on the device
+        memory_budget = model_management.get_total_memory(device) * 0.85
+        scale = flow_scale
+        while True:
+            # the coarsest correlation level needs at least 2 pixels, which is 128 at flow resolution
+            flow_h = max(128, round(pad_h * scale / 32) * 32)
+            flow_w = max(128, round(pad_w * scale / 32) * 32)
+            memory_required = gimm.memory_used_forward((flow_h, flow_w), (pad_h, pad_w), dtype)
+            if memory_required <= memory_budget or scale < 0.1:
+                break
+            scale *= 0.9
+        if scale != flow_scale:
+            logging.warning(f"GIMM-VFI: flow_scale lowered from {flow_scale} to {scale:.2f} to fit in memory.")
+        model_management.load_models_gpu([model], memory_required=memory_required)
+
+        def prepare_frame(idx):
+            full = images[idx:idx + 1].movedim(-1, 1).to(device=device, dtype=torch.float32) * 2.0 - 1.0
+            full = pad_to_patch_size(full, (32, 32), padding_mode="replicate")
+            low = full
+            if (flow_h, flow_w) != (pad_h, pad_w):
+                low = F.interpolate(full, size=(flow_h, flow_w), mode="bilinear", align_corners=False)
+            return full, gimm.encode_frame(low.to(dtype))
+
+        total_pairs = num_frames - 1
+        total_steps = total_pairs * (multiplier - 1)
+        pbar = comfy.utils.ProgressBar(total_steps)
+        tqdm_bar = tqdm(total=total_steps, desc="GIMM-VFI")
+
+        timesteps = (torch.arange(1, multiplier, device=device, dtype=torch.float32) / multiplier).split(1)
+        result = torch.empty((total_pairs * multiplier + 1, H, W, 3), dtype=model_management.intermediate_dtype(), device=model_management.intermediate_device())
+        result[0] = images[0]
+        out_idx = 1
+
+        try:
+            # frame features are shared by the two pairs a frame belongs to
+            full0, enc0 = prepare_frame(0)
+            for i in range(total_pairs):
+                full1, enc1 = prepare_frame(i + 1)
+                pair = gimm.encode_pair(enc0, enc1)
+                for t in timesteps:
+                    result[out_idx] = gimm(enc0, enc1, pair, t, full0, full1)[0, :, :H, :W].movedim(0, -1)
+                    out_idx += 1
+                    pbar.update(1)
+                    tqdm_bar.update(1)
+                del pair
+                result[out_idx] = images[i + 1]
+                out_idx += 1
+                full0, enc0 = full1, enc1
+        finally:
+            tqdm_bar.close()
+
+        return io.NodeOutput(result)
+
+
+class PCKVFIExtension(ComfyExtension):
+    @override
+    async def get_node_list(self) -> list[type[io.ComfyNode]]:
+        return [
+            GIMMVFILoader,
+            GIMMVFIInterpolate,
+        ]
