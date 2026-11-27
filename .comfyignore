@@ -1,0 +1,5 @@
+# Files excluded from the published Comfy Registry archive.
+
+.github/
+__pycache__/
+*.py[cod]
