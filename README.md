@@ -12,7 +12,7 @@ Video frame interpolation nodes for ComfyUI. Currently implements [GIMM-VFI](htt
 
 ## Model
 
-Place `gimmvfi_r_arb_lpips_fp32.safetensors` from [Kijai/GIMM-VFI_safetensors](https://huggingface.co/Kijai/GIMM-VFI_safetensors) in `ComfyUI/models/interpolation/gimm-vfi`. Nothing is downloaded automatically.
+The loader always offers `gimmvfi_r_arb_lpips_fp32.safetensors`. If it is selected and not in `ComfyUI/models/interpolation/gimm-vfi`, running the loader downloads it there from [Kijai/GIMM-VFI_safetensors](https://huggingface.co/Kijai/GIMM-VFI_safetensors) (79 MB) and checks its SHA-256. Nothing else is ever downloaded. You can also place the file there yourself.
 
 The flow estimator fine-tuned with GIMM-VFI is bundled in that checkpoint and is the one used here, as in the original repository. The separate `raft-things` file is not needed. The FlowFormer variant (`gimmvfi_f_*`) is not supported.
 

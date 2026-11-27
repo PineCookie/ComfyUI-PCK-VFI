@@ -1,6 +1,8 @@
+import hashlib
 import logging
 import os
 
+import requests
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
@@ -20,6 +22,33 @@ folder_paths.folder_names_and_paths["gimm_vfi"] = ([os.path.join(folder_paths.mo
 
 GIMMVFIModel = io.Custom("GIMM_VFI_MODEL")
 
+# checkpoints that can be downloaded when selected but missing, with their sha256
+DOWNLOADABLE = {
+    "gimmvfi_r_arb_lpips_fp32.safetensors": "897b892e7ee481f2e5c09e59661b645abbd6c9aba9c0c01346bbe31aa569e277",
+}
+DOWNLOAD_URL = "https://huggingface.co/Kijai/GIMM-VFI_safetensors/resolve/main/"
+
+
+def download_model(name):
+    path = os.path.join(folder_paths.get_folder_paths("gimm_vfi")[0], name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    logging.info(f"GIMM-VFI: downloading {name} to {path}")
+    sha = hashlib.sha256()
+    part = path + ".part"
+    with requests.get(DOWNLOAD_URL + name, stream=True, timeout=60) as r:
+        r.raise_for_status()
+        pbar = comfy.utils.ProgressBar(int(r.headers.get("content-length", 0)) or None)
+        with open(part, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+                sha.update(chunk)
+                pbar.update(len(chunk))
+    if sha.hexdigest() != DOWNLOADABLE[name]:
+        os.remove(part)
+        raise RuntimeError(f"GIMM-VFI: checksum mismatch for downloaded {name}, the file was discarded.")
+    os.replace(part, path)
+    return path
+
 
 class GIMMVFILoader(io.ComfyNode):
     @classmethod
@@ -29,8 +58,8 @@ class GIMMVFILoader(io.ComfyNode):
             display_name="Load GIMM-VFI Model",
             category="PCK-VFI",
             inputs=[
-                io.Combo.Input("model_name", options=folder_paths.get_filename_list("gimm_vfi"),
-                               tooltip="GIMM-VFI-R checkpoint (gimmvfi_r_*) from models/interpolation/gimm-vfi. The flow estimator bundled in the checkpoint is used, no separate RAFT file is needed."),
+                io.Combo.Input("model_name", options=sorted(set(folder_paths.get_filename_list("gimm_vfi")) | DOWNLOADABLE.keys()),
+                               tooltip="GIMM-VFI-R checkpoint (gimmvfi_r_*) from models/interpolation/gimm-vfi. If gimmvfi_r_arb_lpips_fp32.safetensors is selected and missing, it is downloaded from huggingface.co/Kijai/GIMM-VFI_safetensors. The flow estimator bundled in the checkpoint is used, no separate RAFT file is needed."),
             ],
             outputs=[
                 GIMMVFIModel.Output(),
@@ -39,7 +68,11 @@ class GIMMVFILoader(io.ComfyNode):
 
     @classmethod
     def execute(cls, model_name) -> io.NodeOutput:
-        model_path = folder_paths.get_full_path_or_raise("gimm_vfi", model_name)
+        model_path = folder_paths.get_full_path("gimm_vfi", model_name)
+        if model_path is None:
+            if model_name not in DOWNLOADABLE:
+                raise FileNotFoundError(f"GIMM-VFI model not found: {model_name}")
+            model_path = download_model(model_name)
         sd = comfy.utils.load_torch_file(model_path, safe_load=True)
         if "amt_fproj.weight" not in sd:
             raise ValueError("Not a GIMM-VFI-R checkpoint. Only the RAFT variant (gimmvfi_r_*) is supported.")
