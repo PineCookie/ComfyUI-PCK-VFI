@@ -58,7 +58,7 @@ class GIMMVFILoader(io.ComfyNode):
             display_name="Load GIMM-VFI Model",
             category="PCK-VFI",
             inputs=[
-                io.Combo.Input("model_name", options=sorted(set(folder_paths.get_filename_list("gimm_vfi")) | DOWNLOADABLE.keys()),
+                io.Combo.Input("model_name", options=sorted({f for f in folder_paths.get_filename_list("gimm_vfi") if os.path.basename(f).startswith("gimmvfi_r")} | DOWNLOADABLE.keys()),
                                tooltip="GIMM-VFI-R checkpoint (gimmvfi_r_*) from models/interpolation/gimm-vfi. If gimmvfi_r_arb_lpips_fp32.safetensors is selected and missing, it is downloaded from huggingface.co/Kijai/GIMM-VFI_safetensors. The flow estimator bundled in the checkpoint is used, no separate RAFT file is needed."),
             ],
             outputs=[
