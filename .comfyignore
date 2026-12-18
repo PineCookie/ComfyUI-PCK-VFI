@@ -1,5 +1,6 @@
 # Files excluded from the published Comfy Registry archive.
 
 .github/
+PLANS.md
 __pycache__/
 *.py[cod]

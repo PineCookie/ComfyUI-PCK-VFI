@@ -9,6 +9,12 @@ Video frame interpolation nodes for ComfyUI, implemented natively: pure PyTorch,
 
 Which model works best depends on the footage. In our tests on two clips, GIMM-VFI, BiM-VFI and ComfyUI's built-in FILM were within a few tenths of a dB of each other, and each won somewhere. Try them on your own clips.
 
+## Quick start
+
+Install the plugin under `ComfyUI/custom_nodes` and restart ComfyUI. Connect a model loader to its matching interpolation node and supply a batch of RGB images in playback order. Run the workflow to download the selected default model if needed. See [Models](#models) for offline setup.
+
+With at least two input frames, the output contains `(input_frames - 1) × multiplier + 1` frames, including the originals. Set the video encoder's frame rate to the input frame rate times the multiplier to preserve the timing between original frames. Keep the input rate for slow motion. The full output batch is allocated at once, so long clips can require substantial system memory.
+
 ## Nodes
 
 - **Load GIMM-VFI Model**: loads a `gimmvfi_r_*` checkpoint from `models/interpolation/gimm-vfi`.
@@ -51,7 +57,7 @@ Both conversion paths require PyTorch 2.6 or newer. They verify the official tra
 
 ## Tests and benchmarks
 
-Run from the plugin directory with ComfyUI's Python. The sparse-frame regression needs CUDA and the converted BiM checkpoint. Benchmarks require the default local weights and do not download them.
+Run from the plugin directory with ComfyUI's Python. CUDA-specific tests are skipped when CUDA is unavailable. BiM inference tests also need the converted checkpoint. Benchmarks require the default local weights and do not download them.
 
 ```sh
 python -m unittest discover -s tests -v
