@@ -14,6 +14,12 @@ from ..common import PReLU
 ops = comfy.ops.disable_weight_init
 
 
+def padded_size(shape, pyr_level):
+    # Keep at least 2x2 pixels for instance normalization at the coarsest level.
+    div = 2 ** (pyr_level + 1)
+    return tuple(max(-(-size // div), 2) * div for size in shape)
+
+
 def warp(x, flow):
     """Backward warp with zero padding. Sampling runs in float32, fp16 grids are too coarse for it."""
     H, W = flow.shape[-2:]
@@ -106,9 +112,12 @@ class BiMFN(nn.Module):
         kw = dict(device=device, dtype=dtype, operations=operations)
         self.conv_flow = nn.Sequential(*conv_prelu(2, ch * 2, 7, **kw), *conv_prelu(ch * 2, ch * 2, 3, **kw))
         self.conv_occ = nn.Sequential(*conv_prelu(1, ch * 2, 7, **kw), *conv_prelu(ch * 2, ch * 2, 3, **kw))
-        self.conv_corr = nn.Sequential(nn.LeakyReLU(0.1), *conv_prelu(81, ch * 2, 1, **kw), *conv_prelu(ch * 2, ch * 2, 3, **kw))
+        self.correlation_dtype = torch.float32
+        wide_ops = comfy.ops.manual_cast if operations is ops else operations
+        wide = dict(kw, operations=wide_ops)
+        self.conv_corr = nn.Sequential(nn.LeakyReLU(0.1), *conv_prelu(81, ch * 2, 1, **wide), *conv_prelu(ch * 2, ch * 2, 3, **wide))
         for name, cin, cout in (("conv0", 18, 12), ("conv1", 12, 8), ("conv2", 8, 6), ("conv3", 6, 6)):
-            setattr(self, name, nn.Sequential(*conv_prelu(ch * cin, ch * cout, 1, **kw), operations.Conv2d(ch * cout, ch * cout, 3, padding=1, device=device, dtype=dtype)))
+            setattr(self, name, nn.Sequential(*conv_prelu(ch * cin, ch * cout, 1, **wide), wide_ops.Conv2d(ch * cout, ch * cout, 3, padding=1, device=device, dtype=dtype)))
         self.dem = nn.Sequential(*conv_prelu(1, ch * 4, 1, **kw), operations.Conv2d(ch * 4, ch * 6, 1, device=device, dtype=dtype))
         self.aem = nn.Sequential(*conv_prelu(2, ch * 4, 1, **kw), operations.Conv2d(ch * 4, ch * 6, 1, device=device, dtype=dtype))
         self.bim_mconv = BiMMConv(ch * 6, **kw)
@@ -126,10 +135,14 @@ class BiMFN(nn.Module):
         dtype = feat0.dtype
         feat0 = warp(feat0, last_flow[:, :2])
         feat1 = warp(feat1, last_flow[:, 2:])
+        # Sparse frames can overflow both the dot products and every block up to LayerNorm.
+        wide = self.correlation_dtype if dtype == torch.float16 else dtype
+        feat0, feat1 = feat0.to(wide), feat1.to(wide)
         corr0, corr1 = cost_volumes(feat0, feat1)
         corr0 = self.conv_corr(corr0)
         corr1 = self.conv_corr(corr1)
-        x = torch.cat([corr0, corr1, feat0, feat1, self.conv_flow(last_flow[:, :2].to(dtype)), self.conv_flow(last_flow[:, 2:].to(dtype)), self.conv_occ(last_occ.to(dtype))], dim=1)
+        x = torch.cat([corr0, corr1, feat0, feat1, self.conv_flow(last_flow[:, :2].to(dtype)).to(wide),
+                       self.conv_flow(last_flow[:, 2:].to(dtype)).to(wide), self.conv_occ(last_occ.to(dtype)).to(wide)], dim=1)
         x = self.conv3[1](self.conv3[0](self.conv2(self.conv1(self.conv0(x)))))
         # the last conv before the norm reaches ~2e5 on real footage, past the fp16 range, so it and the norm run in float32
         conv, norm = self.conv3[2], self.bim_mconv.conv_FV[0]
@@ -221,9 +234,13 @@ class BiMVFI(nn.Module):
     def get_dtype(self):
         return self.mfe.conv.weight.dtype
 
-    def memory_used_forward(self, shape, dtype):
-        """Measured peak for one frame is ~700 bytes per pixel per byte of dtype, at every resolution from 288p to 4K."""
-        return 750 * dtype.itemsize * shape[0] * shape[1]
+    def memory_used_forward(self, shape, dtype, pyr_level):
+        """Budget for padded activations, including extra workspace for FP32 correlations on FP16 devices."""
+        h, w = padded_size(shape, pyr_level)
+        bytes_per_pixel = 750 * dtype.itemsize
+        if dtype == torch.float16 and self.bimfn.correlation_dtype == torch.float32:
+            bytes_per_pixel = 1900
+        return bytes_per_pixel * h * w
 
     def encode_pair(self, img0, img1, pyr_level):
         """Everything that does not depend on the timestep. img0/img1 are [1, 3, H, W] float32 in [0, 1]."""
@@ -231,9 +248,8 @@ class BiMVFI(nn.Module):
         H, W = img0.shape[-2:]
         mean = (img0.mean() + img1.mean()) / 2
         std = ((img0.var(unbiased=False) + (mean - img0.mean()) ** 2 + img1.var(unbiased=False) + (mean - img1.mean()) ** 2) / 2).sqrt() + 1e-7
-        # pad to the pyramid's divisor, and to at least twice it so the coarsest feature map keeps 2x2 pixels for its instance norms
-        div = 2 ** (pyr_level + 1)
-        pad = (0, max(-(-W // div), 2) * div - W, 0, max(-(-H // div), 2) * div - H)
+        pad_h, pad_w = padded_size((H, W), pyr_level)
+        pad = (0, pad_w - W, 0, pad_h - H)
         img0 = F.pad((img0 - mean) / std, pad)
         img1 = F.pad((img1 - mean) / std, pad)
         levels = []

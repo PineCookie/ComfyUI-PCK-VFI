@@ -31,15 +31,15 @@ The flow estimator fine-tuned with GIMM-VFI is bundled in that checkpoint and is
 ### BiM-VFI
 
 1. Download the official `bim_vfi.pth` from the link in the [BiM-VFI README](https://github.com/KAIST-VICLab/BiM-VFI#pretrained-model).
-2. Convert it with ComfyUI's Python, which writes a weights-only `bim_vfi.safetensors` (28 MB):
+2. Convert it with ComfyUI's Python (PyTorch 2.6 or newer), which writes a weights-only `bim_vfi.safetensors` (28 MB):
    ```
    python custom_nodes/ComfyUI-PCK-VFI/scripts/convert_bim_vfi.py bim_vfi.pth models/interpolation/bim-vfi/bim_vfi.safetensors
    ```
-   The `.pth` is a training checkpoint that also contains the optimizer and scheduler. The script reads only its tensors and never runs code from the file.
+   The converter accepts only the official training checkpoint (SHA-256 `510cbcb07a7f8fcb17b4da241bbee2a6e20a8eb9bb423cf4df4815b7cd6d1cc0`). It verifies the file before loading it with `weights_only=True` and substitutes inert placeholders for scheduler objects.
 
 ## Notes
 
-- Runs in fp16 where ComfyUI considers it safe, with flow, warping and correlation math (and one BiM-VFI layer that exceeds the fp16 range) kept in float32.
+- Runs in fp16 where ComfyUI considers it safe. Flow and warping use float32. BiM-VFI uses bfloat16 where supported or float32 for local correlations and the following motion estimation blocks to avoid overflow on sparse frames. The final convolution before normalization and the normalization itself use float32.
 - Works with ComfyUI's low VRAM modes and on CPU. Only tested on an NVIDIA GPU and CPU.
 - Rough memory guide from a 16 GB card in fp16:
   - GIMM-VFI is dominated by the all-pairs correlation volume, which grows with the square of the flow resolution: about 5.5 GB at 720p with `flow_scale` 1.0, about 3 GB at 1080p with `flow_scale` 0.5, and about 9 GB at 1080p with `flow_scale` 1.0 (where it was automatically reduced to about 0.8).

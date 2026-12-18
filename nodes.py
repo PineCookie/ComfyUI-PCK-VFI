@@ -210,6 +210,8 @@ class BiMVFILoader(io.ComfyNode):
         model = BiMVFI()
         model.load_state_dict(sd)
         dtype = torch.float16 if model_management.should_use_fp16(model_management.get_torch_device()) else torch.float32
+        if dtype == torch.float16 and model_management.should_use_bf16(model_management.get_torch_device()):
+            model.bimfn.correlation_dtype = torch.bfloat16
         model.eval().to(dtype)
         patcher = comfy.model_patcher.CoreModelPatcher(
             model,
@@ -252,7 +254,7 @@ class BiMVFIInterpolate(io.ComfyNode):
         bim = model.model
         if pyramid_levels == 0:
             pyramid_levels = 7 if H >= 2160 else 6 if H >= 1080 else 5
-        model_management.load_models_gpu([model], memory_required=bim.memory_used_forward((H, W), model.model_dtype()))
+        model_management.load_models_gpu([model], memory_required=bim.memory_used_forward((H, W), model.model_dtype(), pyramid_levels))
 
         encode_pair, synthesize = bim.encode_pair, bim.forward
         if torch_compile:
