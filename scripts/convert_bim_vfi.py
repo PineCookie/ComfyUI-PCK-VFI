@@ -25,11 +25,10 @@ class Stub:
         pass
 
 
-def read_weights(src):
-    # Load exactly the bytes we verified, even if the path changes during conversion.
-    data = src.read_bytes()
+def read_weights(data):
+    # Load exactly the bytes we verified, whether supplied locally or downloaded.
     if hashlib.sha256(data).hexdigest() != OFFICIAL_SHA256:
-        sys.exit("SHA-256 mismatch. Only the official BiM-VFI training checkpoint is supported.")
+        raise ValueError("SHA-256 mismatch. Only the official BiM-VFI training checkpoint is supported.")
     aliases = ["builtins.getattr", "__builtin__.getattr", "torch.optim.lr_scheduler.OneCycleLR"]
     with torch.serialization.safe_globals([(Stub, name) for name in aliases]):
         checkpoint = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
@@ -43,7 +42,10 @@ def main():
     dst = Path(sys.argv[2]) if len(sys.argv) == 3 else src.with_suffix(".safetensors")
     if dst.exists() and src.samefile(dst):
         sys.exit("Output must differ from the source checkpoint.")
-    sd = read_weights(src)
+    try:
+        sd = read_weights(src.read_bytes())
+    except ValueError as exc:
+        sys.exit(str(exc))
     dst.parent.mkdir(parents=True, exist_ok=True)
     save_file(sd, str(dst))
     digest = hashlib.sha256(dst.read_bytes()).hexdigest()

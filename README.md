@@ -15,7 +15,7 @@ Which model works best depends on the footage. In our tests on two clips, GIMM-V
 - **GIMM-VFI Interpolate**: inserts `multiplier - 1` frames between every pair of input frames.
   - `flow_scale`: resolution scale for motion estimation. Frames are always synthesized at full resolution. Lower values are much faster and use far less memory for a small quality loss (e.g. 0.5 for 1080p). It is lowered automatically when a frame pair would not fit in memory.
   - `torch_compile` (advanced, off by default) requires Triton. In our tests, inference was about 25–30% faster after warmup. Each new resolution requires compilation, so longer clips benefit most.
-- **Load BiM-VFI Model**: loads a converted BiM-VFI checkpoint from `models/interpolation/bim-vfi`.
+- **Load BiM-VFI Model**: loads a BiM-VFI checkpoint from `models/interpolation/bim-vfi` and can download and convert the official model on first use.
 - **BiM-VFI Interpolate**: inserts `multiplier - 1` frames between every pair of input frames.
   - `pyramid_levels` (advanced): coarse-to-fine levels for motion estimation. 0 picks it from the frame height like the original (5 below 1080p, 6 from 1080p, 7 from 2160p). More levels handle larger motion but are slower.
   - `torch_compile` (advanced, off by default) roughly doubled inference speed in our tests after warmup. Changing the resolution or `pyramid_levels` triggers recompilation.
@@ -25,18 +25,21 @@ Which model works best depends on the footage. In our tests on two clips, GIMM-V
 
 ### GIMM-VFI
 
-The loader always offers `gimmvfi_r_arb_lpips_fp32.safetensors`. If it is selected and not in `ComfyUI/models/interpolation/gimm-vfi`, running the loader downloads it there from [Kijai/GIMM-VFI_safetensors](https://huggingface.co/Kijai/GIMM-VFI_safetensors) (79 MB) and checks its SHA-256. Nothing else is ever downloaded. You can also place the file there yourself.
+The loader always offers `gimmvfi_r_arb_lpips_fp32.safetensors`. If it is selected and not in `ComfyUI/models/interpolation/gimm-vfi`, running the loader downloads it there from [Kijai/GIMM-VFI_safetensors](https://huggingface.co/Kijai/GIMM-VFI_safetensors) (79 MB) and checks its SHA-256. You can also place the file there yourself.
 
 The flow estimator fine-tuned with GIMM-VFI is bundled in that checkpoint and is the one used here, as in the original repository. The separate `raft-things` file is not needed. The FlowFormer variant (`gimmvfi_f_*`) is not supported.
 
 ### BiM-VFI
 
-1. Download the official `bim_vfi.pth` from the link in the [BiM-VFI README](https://github.com/KAIST-VICLab/BiM-VFI#pretrained-model).
-2. Convert it with ComfyUI's Python (PyTorch 2.6 or newer), which writes a weights-only `bim_vfi.safetensors` (28 MB):
-   ```
-   python custom_nodes/ComfyUI-PCK-VFI/scripts/convert_bim_vfi.py bim_vfi.pth models/interpolation/bim-vfi/bim_vfi.safetensors
-   ```
-   The converter accepts only the official training checkpoint (SHA-256 `510cbcb07a7f8fcb17b4da241bbee2a6e20a8eb9bb423cf4df4815b7cd6d1cc0`). It verifies the file before loading it with `weights_only=True` and substitutes inert placeholders for scheduler objects.
+Select `bim_vfi.safetensors` and run **Load BiM-VFI Model**. The loader first checks `ComfyUI/models/interpolation/bim-vfi` for the converted weights (28 MB). If missing, it converts a local `bim_vfi.pth` or downloads the [official checkpoint](https://github.com/KAIST-VICLab/BiM-VFI#pretrained-model) from Google Drive (83 MB) and converts it locally. Only the converted file is saved. An existing local `.pth` is left untouched.
+
+If Google Drive blocks automatic downloads, place the official `bim_vfi.pth` in the same directory and run the loader again. For offline installation, you can also convert it manually using ComfyUI's Python.
+
+```sh
+python custom_nodes/ComfyUI-PCK-VFI/scripts/convert_bim_vfi.py bim_vfi.pth models/interpolation/bim-vfi/bim_vfi.safetensors
+```
+
+Both conversion paths require PyTorch 2.6 or newer. They verify the official training checkpoint's SHA-256 (`510cbcb07a7f8fcb17b4da241bbee2a6e20a8eb9bb423cf4df4815b7cd6d1cc0`) before loading with `weights_only=True` and substitute inert placeholders for scheduler objects.
 
 ## Notes
 

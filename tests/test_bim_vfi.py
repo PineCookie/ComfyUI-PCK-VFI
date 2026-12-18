@@ -3,8 +3,9 @@
 import importlib
 from pathlib import Path
 import sys
+import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import load_file
@@ -14,16 +15,69 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT.parent.parent), str(ROOT.parent)]
 model = importlib.import_module(f"{ROOT.name}.bim_vfi.model")
 converter = importlib.import_module(f"{ROOT.name}.scripts.convert_bim_vfi")
+nodes = importlib.import_module(f"{ROOT.name}.nodes")
 WEIGHTS = ROOT.parent.parent / "models/interpolation/bim-vfi/bim_vfi.safetensors"
+
+
+class BiMInstallTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        folders = patch.dict(nodes.folder_paths.folder_names_and_paths,
+                             {"bim_vfi": ([tmp.name], {".safetensors", ".pth"})})
+        folders.start()
+        self.addCleanup(folders.stop)
+        request = patch.object(nodes.requests, "get")
+        self.get = request.start()
+        self.addCleanup(request.stop)
+        self.response = self.get.return_value.__enter__.return_value
+        self.response.headers = {}
+        self.response.iter_content.return_value = [b"test", b"data"]
+
+    def test_download_once(self):
+        with patch.object(nodes.folder_paths, "get_filename_list", return_value=[]):
+            self.assertEqual(nodes.BiMVFILoader.define_schema().inputs[0].options, [nodes.BIM_MODEL])
+        self.get.assert_not_called()
+        sd = {"test": torch.ones(1)}
+        with patch.object(nodes, "BIM_SIZE", 8), patch.object(converter, "read_weights", return_value=sd) as read:
+            path = nodes._bim_path(nodes.BIM_MODEL)
+            self.assertEqual(nodes._bim_path(nodes.BIM_MODEL), path)
+            read.assert_called_once_with(b"testdata")
+        self.get.assert_called_once_with(nodes.BIM_URL, stream=True, timeout=60)
+        torch.testing.assert_close(load_file(path), sd)
+        self.assertEqual(list(self.root.iterdir()), [Path(path)])
+
+    def test_local_source_and_failed_write(self):
+        src = self.root / nodes.BIM_SOURCE
+        src.write_bytes(b"testdata")
+        with patch.object(converter, "read_weights", return_value={"test": torch.ones(1)}), \
+             patch.object(converter, "save_file", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                nodes._bim_path(nodes.BIM_MODEL)
+        self.assertEqual(list(self.root.iterdir()), [src])
+        self.assertEqual(src.read_bytes(), b"testdata")
+        with self.assertRaises(FileNotFoundError):
+            nodes._bim_path("missing.safetensors")
+        self.get.assert_not_called()
+
+    def test_invalid_downloads_leave_no_files(self):
+        with patch.object(nodes, "BIM_SIZE", 8):
+            for body in (b"short", b"too large", b"testdata"):
+                self.response.iter_content.return_value = [body]
+                with self.assertRaises((RuntimeError, ValueError)):
+                    nodes._bim_path(nodes.BIM_MODEL)
+            self.response.headers = {"Content-Type": "text/html; charset=UTF-8"}
+            with self.assertRaisesRegex(RuntimeError, "Google Drive"):
+                nodes._bim_path(nodes.BIM_MODEL)
+        self.assertEqual(list(self.root.iterdir()), [])
 
 
 class BiMVFITest(unittest.TestCase):
     def test_reject_before_deserialization(self):
-        src = Mock()
-        src.read_bytes.return_value = b"invalid checkpoint"
         with patch.object(torch, "load") as load:
-            with self.assertRaisesRegex(SystemExit, "SHA-256"):
-                converter.read_weights(src)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                converter.read_weights(b"invalid checkpoint")
             load.assert_not_called()
 
     def test_padded_memory(self):

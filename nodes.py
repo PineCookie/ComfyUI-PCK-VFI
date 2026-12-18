@@ -1,6 +1,9 @@
 import hashlib
 import logging
 import os
+from pathlib import Path
+import tempfile
+import threading
 
 import requests
 import torch
@@ -18,6 +21,7 @@ from comfy_api.latest import ComfyExtension, io
 
 from .bim_vfi.model import BiMVFI
 from .gimm_vfi.model import GIMMVFI
+from .scripts import convert_bim_vfi
 
 folder_paths.folder_names_and_paths["gimm_vfi"] = ([os.path.join(folder_paths.models_dir, "interpolation", "gimm-vfi")], folder_paths.supported_pt_extensions)
 folder_paths.folder_names_and_paths["bim_vfi"] = ([os.path.join(folder_paths.models_dir, "interpolation", "bim-vfi")], folder_paths.supported_pt_extensions)
@@ -205,6 +209,56 @@ class GIMMVFIInterpolate(io.ComfyNode):
         return _interpolate(images, multiplier, device, "GIMM-VFI", prepare_frame, prepare_pair)
 
 
+BIM_MODEL = "bim_vfi.safetensors"
+BIM_SOURCE = "bim_vfi.pth"
+BIM_URL = "https://drive.usercontent.google.com/download?id=18Wre7XyRtu_wtFRzcsit6oNfHiFRt9vC&export=download&confirm=t"
+BIM_SIZE = 82_749_822
+_bim_install_lock = threading.Lock()
+
+
+def _download_bim():
+    logging.info("BiM-VFI: downloading the official checkpoint from Google Drive")
+    data = bytearray()
+    try:
+        with requests.get(BIM_URL, stream=True, timeout=60) as response:
+            response.raise_for_status()
+            if "text/html" in response.headers.get("Content-Type", "").lower():
+                raise ValueError("Google Drive returned a web page instead of the checkpoint")
+            progress = comfy.utils.ProgressBar(BIM_SIZE)
+            for chunk in response.iter_content(1 << 20):
+                if len(data) + len(chunk) > BIM_SIZE:
+                    raise ValueError("Unexpected checkpoint size")
+                data.extend(chunk)
+                progress.update(len(chunk))
+            if len(data) != BIM_SIZE:
+                raise ValueError("Incomplete checkpoint")
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError(f"BiM-VFI download failed ({exc}). Place the official {BIM_SOURCE} in "
+                           "models/interpolation/bim-vfi and retry.") from exc
+    return data
+
+
+def _bim_path(name):
+    if name not in (BIM_MODEL, BIM_SOURCE):
+        return folder_paths.get_full_path_or_raise("bim_vfi", name)
+    with _bim_install_lock:
+        existing = folder_paths.get_full_path("bim_vfi", BIM_MODEL)
+        if existing:
+            return existing
+        dst = Path(folder_paths.get_folder_paths("bim_vfi")[0]) / BIM_MODEL
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        source = folder_paths.get_full_path("bim_vfi", BIM_SOURCE)
+        data = Path(source).read_bytes() if source else _download_bim()
+        logging.info("BiM-VFI: verifying and converting %s to %s", source or BIM_SOURCE, dst)
+        sd = convert_bim_vfi.read_weights(data)
+        # Publish only a complete file, on the same filesystem as the destination.
+        with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+            part = Path(tmp) / "weights.part"
+            convert_bim_vfi.save_file(sd, str(part))
+            part.replace(dst)
+        return str(dst)
+
+
 class BiMVFILoader(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -213,8 +267,9 @@ class BiMVFILoader(io.ComfyNode):
             display_name="Load BiM-VFI Model",
             category="PCK-VFI",
             inputs=[
-                io.Combo.Input("model_name", options=folder_paths.get_filename_list("bim_vfi"),
-                               tooltip="BiM-VFI checkpoint from models/interpolation/bim-vfi, converted from the official bim_vfi.pth with scripts/convert_bim_vfi.py."),
+                io.Combo.Input("model_name", options=[BIM_MODEL] + [
+                    f for f in folder_paths.get_filename_list("bim_vfi") if f not in (BIM_MODEL, BIM_SOURCE)],
+                    tooltip="If bim_vfi.safetensors is missing, convert the local official bim_vfi.pth or download it from Google Drive first. Research and education only."),
             ],
             outputs=[
                 BiMVFIModel.Output(),
@@ -223,7 +278,7 @@ class BiMVFILoader(io.ComfyNode):
 
     @classmethod
     def execute(cls, model_name) -> io.NodeOutput:
-        sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("bim_vfi", model_name), safe_load=True)
+        sd = comfy.utils.load_torch_file(_bim_path(model_name), safe_load=True)
         if "bimfn.conv0.0.weight" not in sd:
             raise ValueError("Not a BiM-VFI checkpoint. Convert the official bim_vfi.pth with scripts/convert_bim_vfi.py.")
         return _load_model(BiMVFI(), sd)
