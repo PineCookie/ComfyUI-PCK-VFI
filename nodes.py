@@ -68,10 +68,11 @@ def _load_model(model, sd):
     ))
 
 
-def _inference_functions(model, compile_enabled):
+def _inference_functions(model, compile_enabled, *, per_frame=False):
+    encode = model.encode_frame if per_frame else model.encode_pair
     if compile_enabled:
-        return torch.compile(model.encode_pair, dynamic=False), torch.compile(model.forward, dynamic=False)
-    return model.encode_pair, model.forward
+        return torch.compile(encode, dynamic=False), torch.compile(model.forward, dynamic=False)
+    return encode, model.forward
 
 
 def _interpolate(images, multiplier, device, name, prepare_frame, prepare_pair):
@@ -244,6 +245,8 @@ class BiMVFIInterpolate(io.ComfyNode):
                              tooltip="Coarse-to-fine levels used for motion estimation. 0 picks it from the frame height like the original: 5 below 1080p, 6 from 1080p, 7 from 2160p. More levels handle larger motion but are slower."),
                 io.Boolean.Input("torch_compile", default=False, advanced=True,
                                  tooltip="Compile the model with torch.compile (needs Triton). About twice as fast per frame, but the first run at each new resolution or pyramid_levels value spends several minutes compiling, so it only pays off for long clips."),
+                io.Boolean.Input("cache_features", default=False, advanced=True,
+                                 tooltip="Encode each frame once and reuse it for the next pair. Uses per-frame normalization, which can change brightness and motion. Most useful for long clips at 2x."),
             ],
             outputs=[
                 io.Image.Output(),
@@ -251,7 +254,7 @@ class BiMVFIInterpolate(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, images, multiplier, pyramid_levels=0, torch_compile=False) -> io.NodeOutput:
+    def execute(cls, model, images, multiplier, pyramid_levels=0, torch_compile=False, cache_features=False) -> io.NodeOutput:
         num_frames, H, W = images.shape[:3]
         if num_frames < 2:
             return io.NodeOutput(images)
@@ -262,13 +265,16 @@ class BiMVFIInterpolate(io.ComfyNode):
             pyramid_levels = 7 if H >= 2160 else 6 if H >= 1080 else 5
         model_management.load_models_gpu([model], memory_required=bim.memory_used_forward((H, W), model.model_dtype(), pyramid_levels))
 
-        encode_pair, synthesize = _inference_functions(bim, torch_compile)
+        encode, synthesize = _inference_functions(bim, torch_compile, per_frame=cache_features)
+
+        def prepare_frame(frame):
+            return encode(frame, pyramid_levels)
 
         def prepare_pair(left, right):
-            pair = encode_pair(left, right, pyramid_levels)
+            pair = (left, right) if cache_features else encode(left, right, pyramid_levels)
             return lambda t: synthesize(pair, t)
 
-        return _interpolate(images, multiplier, device, "BiM-VFI", None, prepare_pair)
+        return _interpolate(images, multiplier, device, "BiM-VFI", prepare_frame if cache_features else None, prepare_pair)
 
 
 class PCKVFIExtension(ComfyExtension):

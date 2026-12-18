@@ -77,8 +77,10 @@ def benchmark(args):
     if not cuda and device.type != "cpu":
         raise ValueError("This benchmark supports CUDA and CPU timing only")
 
+    options = {"cache_features": True} if args.cache_features else {}
+
     def run():
-        return node.execute(model, images, args.multiplier, param, args.compile)[0]
+        return node.execute(model, images, args.multiplier, param, args.compile, **options)[0]
 
     for _ in range(args.warmup):
         run()
@@ -96,13 +98,20 @@ def benchmark(args):
         if cuda:
             peaks.append(torch.cuda.max_memory_allocated(device) - baseline)
         if i == 0:
-            psnr, ssim = quality(output.cpu(), reference, args.multiplier)
+            cpu = output.cpu()
+            psnr, ssim = quality(cpu, reference, args.multiplier)
+            # Compare frame-to-frame changes, including transitions to source frames.
+            temporal_mae = statistics.mean(
+                ((cpu[j].float() - cpu[j-1].float()) - (reference[j] - reference[j-1])).abs().mean().item()
+                for j in range(1, len(cpu)))
+            del cpu
         del output
     return dict(config=vars(args), torch=torch.__version__, device=torch.cuda.get_device_name(device) if cuda else str(device),
                 dtype=str(model.model_dtype()), weights_sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
                 frames_sha256=hashlib.sha256(reference.contiguous().numpy().tobytes()).hexdigest(),
                 node_ms=samples, median_ms_per_insert=statistics.median(samples) / (args.pairs * (args.multiplier - 1)),
-                peak_extra_mib=max(peaks) / 2**20 if cuda else None, psnr_db=psnr, ssim=ssim)
+                peak_extra_mib=max(peaks) / 2**20 if cuda else None, psnr_db=psnr, ssim=ssim,
+                temporal_mae=temporal_mae)
 
 
 if __name__ == "__main__":
@@ -110,11 +119,14 @@ if __name__ == "__main__":
     parser.add_argument("model", choices=["bim", "gimm"])
     parser.add_argument("--video")
     parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--cache-features", action="store_true", help="BiM only: reuse independently normalized frame features")
     parser.add_argument("--flow-scale", type=float, default=1.0)
     parser.add_argument("--pyramid-levels", type=int, choices=range(8), default=0)
     for key, default in dict(width=768, height=576, start=0, pairs=2, multiplier=2, warmup=1, runs=5).items():
         parser.add_argument("--" + key, type=int, default=default)
     args = parser.parse_args()
+    if args.cache_features and args.model != "bim":
+        parser.error("--cache-features requires bim")
     if min(args.width, args.height) < 8 or min(args.pairs, args.warmup, args.runs) < 1 or args.start < 0:
         parser.error("Require dimensions >= 8, positive pairs/warmup/runs and nonnegative start")
     if not 2 <= args.multiplier <= 64 or not 0.1 <= args.flow_scale <= 1:

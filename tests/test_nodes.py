@@ -57,6 +57,22 @@ class NodeTest(unittest.TestCase):
         self.model.memory_used_forward.assert_called_once_with((33, 65), torch.float32, 5)
         self.assertEqual(self.model.encode_pair.call_args.args[-1], 5)
 
+    def test_bim_cache_is_local_to_each_run(self):
+        compile_fn = self.enter_patch(torch, "compile", side_effect=lambda fn, dynamic: fn)
+        self.model.encode_frame.side_effect = lambda frame, depth: frame.clone()
+        self.model.forward.side_effect = lambda pair, t: torch.lerp(*pair, t)
+        for images in (self.images, self.images.flip(0)):
+            result = nodes.BiMVFIInterpolate.execute(self.patcher, images, 3, 4, True, True)[0]
+            expected = torch.linspace(images[0, 0, 0, 0], images[-1, 0, 0, 0], 7)
+            torch.testing.assert_close(result[:, 0, 0, 0], expected)
+        self.model.encode_pair.assert_not_called()
+        self.assertEqual(self.model.encode_frame.call_count, 6)
+        self.assertEqual(self.model.forward.call_count, 8)
+        compile_fn.assert_any_call(self.model.encode_frame, dynamic=False)
+        calls = self.model.forward.call_args_list
+        self.assertIs(calls[0].args[0][1], calls[2].args[0][0])
+        self.assertIsNot(calls[2].args[0][1], calls[4].args[0][0])
+
     def test_short_inputs_pass_through(self):
         for count in (0, 1):
             images = self.images[:count]

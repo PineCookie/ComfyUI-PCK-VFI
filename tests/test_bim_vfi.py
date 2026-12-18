@@ -41,6 +41,24 @@ class BiMVFITest(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available() and WEIGHTS.is_file(), "needs CUDA and BiM-VFI weights")
     @torch.inference_mode()
+    def test_independent_frames_and_fade(self):
+        net = model.BiMVFI()
+        net.load_state_dict(load_file(str(WEIGHTS)))
+        net.eval().half().cuda()
+        black = torch.zeros(1, 3, 129, 193, device="cuda")
+        white = torch.ones_like(black)
+        middle = torch.rand_like(black)
+        left, right = net.encode_frame(black, 3), net.encode_frame(white, 3)
+        cached = net.encode_frame(middle, 3)
+        for value in (0.25, 0.75):
+            t = torch.tensor([value], device="cuda")
+            fade = net((left, right), t)
+            torch.testing.assert_close(fade, torch.full_like(black, value), atol=1e-5, rtol=0)
+            self.assertTrue(net((left, cached), t).isfinite().all())
+            torch.testing.assert_close(net((cached, right), t), net((net.encode_frame(middle, 3), right), t))
+
+    @unittest.skipUnless(torch.cuda.is_available() and WEIGHTS.is_file(), "needs CUDA and BiM-VFI weights")
+    @torch.inference_mode()
     def test_sparse_frame(self):
         net = model.BiMVFI()
         net.load_state_dict(load_file(str(WEIGHTS)))

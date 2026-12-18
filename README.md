@@ -19,6 +19,7 @@ Which model works best depends on the footage. In our tests on two clips, GIMM-V
 - **BiM-VFI Interpolate**: inserts `multiplier - 1` frames between every pair of input frames.
   - `pyramid_levels` (advanced): coarse-to-fine levels for motion estimation. 0 picks it from the frame height like the original (5 below 1080p, 6 from 1080p, 7 from 2160p). More levels handle larger motion but are slower.
   - `torch_compile` (advanced, off by default) roughly doubled inference speed in our tests after warmup. Changing the resolution or `pyramid_levels` triggers recompilation.
+  - `cache_features` (advanced, off by default) encodes each input frame once and reuses its features for the next pair within the same run. It helps most on longer clips at ×2. A single pair has no features to reuse. The default normalizes each pair jointly. Caching normalizes each frame independently and interpolates the mean and standard deviation across time, so brightness and motion can change. Check fades and fast motion when comparing the two modes.
 
 ## Models
 
@@ -52,6 +53,7 @@ Run from the plugin directory with ComfyUI's Python. The sparse-frame regression
 ```sh
 python -m unittest discover -s tests -v
 python scripts/benchmark.py bim
+python scripts/benchmark.py bim --pairs 5 --cache-features
 python scripts/benchmark.py gimm
 python scripts/benchmark.py gimm --video clip.mp4 --start 20 --width 1920 --height 1080 --flow-scale 0.5 --pairs 2 --multiplier 2
 ```
@@ -59,6 +61,8 @@ python scripts/benchmark.py gimm --video clip.mp4 --start 20 --width 1920 --heig
 Without a video, the benchmark uses a seeded moving texture. With a video, it resizes consecutive frames to the requested size. Every `multiplier`-th frame is an input. The others are references for RGB PSNR (pooled MSE) and mean RGB SSIM (8×8 uniform windows, stride 4). Use the same input hash, dimensions, start, pairs and multiplier for comparisons.
 
 The JSON report includes synchronized node times after warmup, median time per inserted frame and peak extra CUDA allocation above the warm baseline. Timing includes frame transfers and excludes decoding, initial model loading and scoring. Defaults are one warmup and five measured runs. Use `--compile` to measure warm compiled inference. GIMM may reduce the requested flow scale on low-memory devices, so check the warning log.
+
+For BiM-VFI, compare the same command with and without `--cache-features`. The `temporal_mae` metric measures the mean absolute difference between output and reference frame-to-frame RGB changes, using pixel values in [0, 1]. Lower values indicate closer agreement with the reference.
 
 ## License
 

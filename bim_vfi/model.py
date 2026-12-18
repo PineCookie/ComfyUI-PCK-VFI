@@ -244,44 +244,49 @@ class BiMVFI(nn.Module):
 
     def encode_pair(self, img0, img1, pyr_level):
         """Everything that does not depend on the timestep. img0/img1 are [1, 3, H, W] float32 in [0, 1]."""
-        dtype = self.get_dtype()
-        H, W = img0.shape[-2:]
-        mean = (img0.mean() + img1.mean()) / 2
-        std = ((img0.var(unbiased=False) + (mean - img0.mean()) ** 2 + img1.var(unbiased=False) + (mean - img1.mean()) ** 2) / 2).sqrt() + 1e-7
+        mean0, mean1 = img0.mean(), img1.mean()
+        mean = (mean0 + mean1) / 2
+        std = ((img0.var(unbiased=False) + (mean - mean0) ** 2 + img1.var(unbiased=False) + (mean - mean1) ** 2) / 2).sqrt() + 1e-7
+        return self._encode_frame(img0, pyr_level, mean, std), self._encode_frame(img1, pyr_level, mean, std)
+
+    def encode_frame(self, img, pyr_level):
+        """Independent statistics allow this frame to be reused in both adjacent pairs."""
+        return self._encode_frame(img, pyr_level, img.mean(), img.std(unbiased=False) + 1e-7)
+
+    def _encode_frame(self, img, pyr_level, mean, std):
+        H, W = img.shape[-2:]
         pad_h, pad_w = padded_size((H, W), pyr_level)
-        pad = (0, pad_w - W, 0, pad_h - H)
-        img0 = F.pad((img0 - mean) / std, pad)
-        img1 = F.pad((img1 - mean) / std, pad)
+        img = F.pad((img - mean) / std, (0, pad_w - W, 0, pad_h - H))
+        dtype = self.get_dtype()
         levels = []
         for level in range(pyr_level):
+            x = img
             if level:
-                img0_l = F.interpolate(img0, scale_factor=0.5 ** level, mode="bilinear", align_corners=False, antialias=True)
-                img1_l = F.interpolate(img1, scale_factor=0.5 ** level, mode="bilinear", align_corners=False, antialias=True)
-            else:
-                img0_l, img1_l = img0, img1
-            img0_l, img1_l = img0_l.to(dtype), img1_l.to(dtype)
-            levels.append({
-                "img0": img0_l, "img1": img1_l,
-                "feat0": self.mfe(img0_l)[2], "feat1": self.mfe(img1_l)[2],
-                "cfeat0": self.cfe(img0_l), "cfeat1": self.cfe(img1_l),
-            })
+                x = F.interpolate(img, scale_factor=0.5 ** level, mode="bilinear", align_corners=False, antialias=True)
+            x = x.to(dtype)
+            levels.append({"img": x, "motion": self.mfe(x)[2], "context": self.cfe(x)})
         return {"levels": levels, "mean": mean, "std": std, "size": (H, W)}
 
     def forward(self, pair, t):
         """Frame at timestep t ([1] float32 tensor), [1, 3, H, W] float32 in [0, 1]."""
-        levels = pair["levels"]
-        dtype = levels[0]["feat0"].dtype
-        modulation = self.bimfn.bim_modulation(t.to(dtype))
-        h, w = levels[-1]["feat0"].shape[-2:]
+        left, right = pair
+        coarsest = left["levels"][-1]["motion"]
+        modulation = self.bimfn.bim_modulation(t.to(coarsest.dtype))
+        h, w = coarsest.shape[-2:]
         flow = torch.zeros((1, 4, h, w), device=t.device, dtype=torch.float32)
         occ = torch.zeros((1, 1, h, w), device=t.device, dtype=torch.float32)
-        for i, lvl in enumerate(reversed(levels)):
+        for i, (a, b) in enumerate(zip(reversed(left["levels"]), reversed(right["levels"]))):
             if i:
                 flow = F.interpolate(flow, scale_factor=0.5, mode="bilinear", align_corners=False) * 0.5
                 occ = F.interpolate(occ, scale_factor=0.5, mode="bilinear", align_corners=False)
-            flow = self.bimfn(lvl["feat0"], lvl["feat1"], modulation, flow, occ)
-            flows = self.caun(flow, lvl["cfeat0"], lvl["cfeat1"])
-            img, occ = self.sn(lvl["img0"], lvl["img1"], lvl["cfeat0"], lvl["cfeat1"], flows, F.interpolate(occ, scale_factor=4, mode="bilinear"))
+            flow = self.bimfn(a["motion"], b["motion"], modulation, flow, occ)
+            flows = self.caun(flow, a["context"], b["context"])
+            img, occ = self.sn(a["img"], b["img"], a["context"], b["context"], flows,
+                               F.interpolate(occ, scale_factor=4, mode="bilinear"))
             flow = flows[0]
-        H, W = pair["size"]
-        return (img[:, :, :H, :W] * pair["std"] + pair["mean"]).clamp(0.0, 1.0)
+        H, W = left["size"]
+        # Joint normalization gives identical endpoints. For independent frames,
+        # interpolate brightness and contrast at the requested timestep.
+        mean = torch.lerp(left["mean"], right["mean"], t)
+        std = torch.lerp(left["std"], right["std"], t)
+        return (img[:, :, :H, :W] * std + mean).clamp(0.0, 1.0)
