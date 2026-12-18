@@ -76,11 +76,20 @@ class ResBlock(nn.Module):
         self.conv5 = operations.Conv2d(in_ch, in_ch, 3, 1, 1, device=device, dtype=dtype)
         self.prelu = PReLU(in_ch, device=device, dtype=dtype)
 
+    def _update_side(self, out, conv):
+        side = out[:, -self.side_ch:]
+        if not torch.is_grad_enabled() and out.is_contiguous(memory_format=torch.channels_last):
+            # This private activation has no other consumers. Keep its layout and
+            # avoid rebuilding all 256 channels to replace the last 64.
+            side.copy_(conv(side))
+            return out
+        return torch.cat([out[:, :-self.side_ch], conv(side)], dim=1)
+
     def forward(self, x):
-        out = self.conv1(x)
-        out = self.conv3(torch.cat([out[:, :-self.side_ch], self.conv2(out[:, -self.side_ch:])], dim=1))
-        out = self.conv5(torch.cat([out[:, :-self.side_ch], self.conv4(out[:, -self.side_ch:])], dim=1))
-        return self.prelu(x + out)
+        out = self._update_side(self.conv1(x), self.conv2)
+        out = self._update_side(self.conv3(out), self.conv4)
+        out = self.conv5(out)
+        return self.prelu(out.add_(x))
 
 
 class UpdateBlock(nn.Module):
@@ -150,6 +159,14 @@ class InitDecoder(nn.Module):
         return flow0 + out[:, :2], flow1 + out[:, 2:4], out[:, 4:5], out[:, 5:]
 
 
+def _decoder_input(features):
+    # Concatenate directly in channels-last layout without copying the assembled
+    # 273-channel tensor or changing the layout of offloaded model weights.
+    if features[0].is_cuda and features[0].dtype == torch.float16:
+        return torch.cat([x.movedim(1, -1) for x in features], dim=-1).movedim(-1, 1)
+    return torch.cat(features, dim=1)
+
+
 class FinalDecoder(nn.Module):
     def __init__(self, device=None, dtype=None, operations=ops):
         super().__init__()
@@ -177,10 +194,13 @@ class FinalDecoder(nn.Module):
         flow0 = 4.0 * resize(flow0, 4.0)
         flow1 = 4.0 * resize(flow1, 4.0)
         mask = resize(mask, 4.0)
-        x = torch.cat([
+        x = _decoder_input([
             resize(ft, 4.0), warp(f0, flow0).to(dtype), warp(f1, flow1).to(dtype), flow0.to(dtype), flow1.to(dtype), mask,
-            img0.expand(B, -1, -1, -1), img1.expand(B, -1, -1, -1), warp(img0, flow0).to(dtype), warp(img1, flow1).to(dtype)], dim=1)
-        delta_flow0, delta_flow1, delta_mask, img_res = self.convblock(x).split([6, 6, 3, 9], dim=1)
+            img0.expand(B, -1, -1, -1), img1.expand(B, -1, -1, -1), warp(img0, flow0).to(dtype), warp(img1, flow1).to(dtype)])
+        # Release the full-resolution input as soon as the first layer finishes.
+        for layer in self.convblock:
+            x = layer(x)
+        delta_flow0, delta_flow1, delta_mask, img_res = x.split([6, 6, 3, 9], dim=1)
         return flow0.repeat(1, 3, 1, 1) + delta_flow0, flow1.repeat(1, 3, 1, 1) + delta_flow1, torch.sigmoid(mask + delta_mask), img_res
 
 

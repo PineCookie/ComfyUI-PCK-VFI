@@ -14,11 +14,11 @@ Which model works best depends on the footage. In our tests on two clips, GIMM-V
 - **Load GIMM-VFI Model**: loads a `gimmvfi_r_*` checkpoint from `models/interpolation/gimm-vfi`.
 - **GIMM-VFI Interpolate**: inserts `multiplier - 1` frames between every pair of input frames.
   - `flow_scale`: resolution scale for motion estimation. Frames are always synthesized at full resolution. Lower values are much faster and use far less memory for a small quality loss (e.g. 0.5 for 1080p). It is lowered automatically when a frame pair would not fit in memory.
-  - `torch_compile` (advanced, off by default): compiles the model with `torch.compile` (needs Triton). About 25-30% faster, but the first run at each new resolution spends 30-90 s compiling, so it only pays off for long clips.
+  - `torch_compile` (advanced, off by default) requires Triton. In our tests, inference was about 25–30% faster after warmup. Each new resolution requires compilation, so longer clips benefit most.
 - **Load BiM-VFI Model**: loads a converted BiM-VFI checkpoint from `models/interpolation/bim-vfi`.
 - **BiM-VFI Interpolate**: inserts `multiplier - 1` frames between every pair of input frames.
   - `pyramid_levels` (advanced): coarse-to-fine levels for motion estimation. 0 picks it from the frame height like the original (5 below 1080p, 6 from 1080p, 7 from 2160p). More levels handle larger motion but are slower.
-  - `torch_compile` (advanced, off by default): about twice as fast per frame, but the first run at each new resolution or `pyramid_levels` value spends several minutes compiling.
+  - `torch_compile` (advanced, off by default) roughly doubled inference speed in our tests after warmup. Changing the resolution or `pyramid_levels` triggers recompilation.
 
 ## Models
 
@@ -40,9 +40,9 @@ The flow estimator fine-tuned with GIMM-VFI is bundled in that checkpoint and is
 ## Notes
 
 - Runs in fp16 where ComfyUI considers it safe. Flow and warping use float32. BiM-VFI uses bfloat16 where supported or float32 for local correlations and the following motion estimation blocks to avoid overflow on sparse frames. The final convolution before normalization and the normalization itself use float32.
-- Works with ComfyUI's low VRAM modes and on CPU. Only tested on an NVIDIA GPU and CPU.
-- Rough memory guide from a 16 GB card in fp16:
-  - GIMM-VFI is dominated by the all-pairs correlation volume, which grows with the square of the flow resolution: about 5.5 GB at 720p with `flow_scale` 1.0, about 3 GB at 1080p with `flow_scale` 0.5, and about 9 GB at 1080p with `flow_scale` 1.0 (where it was automatically reduced to about 0.8).
+- Supports ComfyUI's low VRAM modes and CPU inference.
+- Approximate VRAM usage in fp16
+  - GIMM-VFI uses about 4.1 GiB of additional VRAM at 720p with `flow_scale` 1.0 and 2.0 GiB at 1080p with `flow_scale` 0.5 (×2 interpolation after warmup, compilation off). Lowering `flow_scale` reduces memory use because the correlation volume grows with the square of the pixel count at flow resolution.
   - BiM-VFI grows linearly with the frame size: about 1.2 GB at 720p, 2.7 GB at 1080p and 11 GB at 4K.
 
 ## Tests and benchmarks
