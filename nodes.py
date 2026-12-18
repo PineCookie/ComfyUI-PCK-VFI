@@ -53,6 +53,58 @@ def download_model(name):
     return path
 
 
+def _load_model(model, sd):
+    device = model_management.get_torch_device()
+    dtype = torch.float16 if model_management.should_use_fp16(device) else torch.float32
+    model.load_state_dict(sd)
+    if isinstance(model, BiMVFI) and dtype == torch.float16 and model_management.should_use_bf16(device):
+        model.bimfn.correlation_dtype = torch.bfloat16
+    model.eval().to(dtype)
+    return io.NodeOutput(comfy.model_patcher.CoreModelPatcher(
+        model,
+        load_device=device,
+        offload_device=model_management.unet_offload_device(),
+        fast_disk=comfy.storage.state_dict_fast_disk(sd),
+    ))
+
+
+def _inference_functions(model, compile_enabled):
+    if compile_enabled:
+        return torch.compile(model.encode_pair, dynamic=False), torch.compile(model.forward, dynamic=False)
+    return model.encode_pair, model.forward
+
+
+def _interpolate(images, multiplier, device, name, prepare_frame, prepare_pair):
+    """Prepare each source frame once and release each pair before encoding the next."""
+    count, h, w, channels = images.shape
+    if channels != 3:
+        raise ValueError(f"{name} expects RGB images with 3 channels, got {channels}.")
+    total = (count - 1) * (multiplier - 1)
+    steps = (torch.arange(1, multiplier, device=device, dtype=torch.float32) / multiplier).split(1)
+    result = torch.empty(((count - 1) * multiplier + 1, h, w, 3),
+                         dtype=model_management.intermediate_dtype(), device=model_management.intermediate_device())
+
+    def read_frame(index):
+        frame = images[index:index + 1].movedim(-1, 1).to(device=device, dtype=torch.float32)
+        return prepare_frame(frame) if prepare_frame else frame
+
+    result[0] = images[0]
+    progress = comfy.utils.ProgressBar(total)
+    with tqdm(total=total, desc=name) as bar:
+        left = read_frame(0)
+        for i in range(count - 1):
+            right = read_frame(i + 1)
+            render = prepare_pair(left, right)
+            for j, t in enumerate(steps, 1):
+                result[i * multiplier + j] = render(t)[0, :, :h, :w].movedim(0, -1)
+                progress.update(1)
+                bar.update(1)
+            del render
+            result[(i + 1) * multiplier] = images[i + 1]
+            left = right
+    return io.NodeOutput(result)
+
+
 class GIMMVFILoader(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -82,17 +134,7 @@ class GIMMVFILoader(io.ComfyNode):
         # each downsample norm is stored a second time under norm3
         sd = {k: v for k, v in sd.items() if ".norm3." not in k}
 
-        model = GIMMVFI()
-        model.load_state_dict(sd)
-        dtype = torch.float16 if model_management.should_use_fp16(model_management.get_torch_device()) else torch.float32
-        model.eval().to(dtype)
-        patcher = comfy.model_patcher.CoreModelPatcher(
-            model,
-            load_device=model_management.get_torch_device(),
-            offload_device=model_management.unet_offload_device(),
-            fast_disk=comfy.storage.state_dict_fast_disk(sd),
-        )
-        return io.NodeOutput(patcher)
+        return _load_model(GIMMVFI(), sd)
 
 
 class GIMMVFIInterpolate(io.ComfyNode):
@@ -143,47 +185,23 @@ class GIMMVFIInterpolate(io.ComfyNode):
             logging.warning(f"GIMM-VFI: flow_scale lowered from {flow_scale} to {scale:.2f} to fit in memory.")
         model_management.load_models_gpu([model], memory_required=memory_required)
 
-        def prepare_frame(idx):
-            full = images[idx:idx + 1].movedim(-1, 1).to(device=device, dtype=torch.float32) * 2.0 - 1.0
+        def prepare_frame(frame):
+            full = frame * 2.0 - 1.0
             full = pad_to_patch_size(full, (32, 32), padding_mode="replicate")
             low = full
             if (flow_h, flow_w) != (pad_h, pad_w):
                 low = F.interpolate(full, size=(flow_h, flow_w), mode="bilinear", align_corners=False)
             return full, gimm.encode_frame(low.to(dtype))
 
-        total_pairs = num_frames - 1
-        total_steps = total_pairs * (multiplier - 1)
-        pbar = comfy.utils.ProgressBar(total_steps)
-        tqdm_bar = tqdm(total=total_steps, desc="GIMM-VFI")
+        encode_pair, synthesize = _inference_functions(gimm, torch_compile)
 
-        timesteps = (torch.arange(1, multiplier, device=device, dtype=torch.float32) / multiplier).split(1)
-        result = torch.empty((total_pairs * multiplier + 1, H, W, 3), dtype=model_management.intermediate_dtype(), device=model_management.intermediate_device())
-        result[0] = images[0]
-        out_idx = 1
-        encode_pair, synthesize = gimm.encode_pair, gimm.forward
-        if torch_compile:
-            encode_pair = torch.compile(encode_pair, dynamic=False)
-            synthesize = torch.compile(synthesize, dynamic=False)
+        def prepare_pair(left, right):
+            full0, enc0 = left
+            full1, enc1 = right
+            pair = encode_pair(enc0, enc1)
+            return lambda t: synthesize(enc0, enc1, pair, t, full0, full1)
 
-        try:
-            # frame features are shared by the two pairs a frame belongs to
-            full0, enc0 = prepare_frame(0)
-            for i in range(total_pairs):
-                full1, enc1 = prepare_frame(i + 1)
-                pair = encode_pair(enc0, enc1)
-                for t in timesteps:
-                    result[out_idx] = synthesize(enc0, enc1, pair, t, full0, full1)[0, :, :H, :W].movedim(0, -1)
-                    out_idx += 1
-                    pbar.update(1)
-                    tqdm_bar.update(1)
-                del pair
-                result[out_idx] = images[i + 1]
-                out_idx += 1
-                full0, enc0 = full1, enc1
-        finally:
-            tqdm_bar.close()
-
-        return io.NodeOutput(result)
+        return _interpolate(images, multiplier, device, "GIMM-VFI", prepare_frame, prepare_pair)
 
 
 class BiMVFILoader(io.ComfyNode):
@@ -207,19 +225,7 @@ class BiMVFILoader(io.ComfyNode):
         sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("bim_vfi", model_name), safe_load=True)
         if "bimfn.conv0.0.weight" not in sd:
             raise ValueError("Not a BiM-VFI checkpoint. Convert the official bim_vfi.pth with scripts/convert_bim_vfi.py.")
-        model = BiMVFI()
-        model.load_state_dict(sd)
-        dtype = torch.float16 if model_management.should_use_fp16(model_management.get_torch_device()) else torch.float32
-        if dtype == torch.float16 and model_management.should_use_bf16(model_management.get_torch_device()):
-            model.bimfn.correlation_dtype = torch.bfloat16
-        model.eval().to(dtype)
-        patcher = comfy.model_patcher.CoreModelPatcher(
-            model,
-            load_device=model_management.get_torch_device(),
-            offload_device=model_management.unet_offload_device(),
-            fast_disk=comfy.storage.state_dict_fast_disk(sd),
-        )
-        return io.NodeOutput(patcher)
+        return _load_model(BiMVFI(), sd)
 
 
 class BiMVFIInterpolate(io.ComfyNode):
@@ -256,39 +262,13 @@ class BiMVFIInterpolate(io.ComfyNode):
             pyramid_levels = 7 if H >= 2160 else 6 if H >= 1080 else 5
         model_management.load_models_gpu([model], memory_required=bim.memory_used_forward((H, W), model.model_dtype(), pyramid_levels))
 
-        encode_pair, synthesize = bim.encode_pair, bim.forward
-        if torch_compile:
-            encode_pair = torch.compile(encode_pair, dynamic=False)
-            synthesize = torch.compile(synthesize, dynamic=False)
+        encode_pair, synthesize = _inference_functions(bim, torch_compile)
 
-        total_pairs = num_frames - 1
-        total_steps = total_pairs * (multiplier - 1)
-        pbar = comfy.utils.ProgressBar(total_steps)
-        tqdm_bar = tqdm(total=total_steps, desc="BiM-VFI")
+        def prepare_pair(left, right):
+            pair = encode_pair(left, right, pyramid_levels)
+            return lambda t: synthesize(pair, t)
 
-        timesteps = (torch.arange(1, multiplier, device=device, dtype=torch.float32) / multiplier).split(1)
-        result = torch.empty((total_pairs * multiplier + 1, H, W, 3), dtype=model_management.intermediate_dtype(), device=model_management.intermediate_device())
-        result[0] = images[0]
-        out_idx = 1
-
-        try:
-            frame0 = images[0:1].movedim(-1, 1).to(device=device, dtype=torch.float32)
-            for i in range(total_pairs):
-                frame1 = images[i + 1:i + 2].movedim(-1, 1).to(device=device, dtype=torch.float32)
-                pair = encode_pair(frame0, frame1, pyramid_levels)
-                for t in timesteps:
-                    result[out_idx] = synthesize(pair, t)[0].movedim(0, -1)
-                    out_idx += 1
-                    pbar.update(1)
-                    tqdm_bar.update(1)
-                del pair
-                result[out_idx] = images[i + 1]
-                out_idx += 1
-                frame0 = frame1
-        finally:
-            tqdm_bar.close()
-
-        return io.NodeOutput(result)
+        return _interpolate(images, multiplier, device, "BiM-VFI", None, prepare_pair)
 
 
 class PCKVFIExtension(ComfyExtension):

@@ -45,6 +45,21 @@ The flow estimator fine-tuned with GIMM-VFI is bundled in that checkpoint and is
   - GIMM-VFI is dominated by the all-pairs correlation volume, which grows with the square of the flow resolution: about 5.5 GB at 720p with `flow_scale` 1.0, about 3 GB at 1080p with `flow_scale` 0.5, and about 9 GB at 1080p with `flow_scale` 1.0 (where it was automatically reduced to about 0.8).
   - BiM-VFI grows linearly with the frame size: about 1.2 GB at 720p, 2.7 GB at 1080p and 11 GB at 4K.
 
+## Tests and benchmarks
+
+Run from the plugin directory with ComfyUI's Python. The sparse-frame regression needs CUDA and the converted BiM checkpoint. Benchmarks require the default local weights and do not download them.
+
+```sh
+python -m unittest discover -s tests -v
+python scripts/benchmark.py bim
+python scripts/benchmark.py gimm
+python scripts/benchmark.py gimm --video clip.mp4 --start 20 --width 1920 --height 1080 --flow-scale 0.5 --pairs 2 --multiplier 2
+```
+
+Without a video, the benchmark uses a seeded moving texture. With a video, it resizes consecutive frames to the requested size. Every `multiplier`-th frame is an input. The others are references for RGB PSNR (pooled MSE) and mean RGB SSIM (8×8 uniform windows, stride 4). Use the same input hash, dimensions, start, pairs and multiplier for comparisons.
+
+The JSON report includes synchronized node times after warmup, median time per inserted frame and peak extra CUDA allocation above the warm baseline. Timing includes frame transfers and excludes decoding, initial model loading and scoring. Defaults are one warmup and five measured runs. Use `--compile` to measure warm compiled inference. GIMM may reduce the requested flow scale on low-memory devices, so check the warning log.
+
 ## License
 
 - GIMM-VFI: S-Lab License 1.0, see `LICENSE`. Redistribution and use are permitted for non-commercial purposes only; contact the GIMM-VFI authors for commercial use.
