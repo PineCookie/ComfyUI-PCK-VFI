@@ -302,7 +302,9 @@ class GIMMVFI(nn.Module):
         flows = self.flow_estimator(pyramids, torch.cat([enc0["net"], enc1["net"]]), torch.cat([enc0["inp"], enc1["inp"]]), iters)
         del pyramids
         flow_max = flows.abs().max()
-        normalized = (torch.cat([flows[:1], -flows[1:]]) / flow_max + 1.0) / 2.0
+        # Zero motion maps to the midpoint. Keep the original zero for decoding.
+        divisor = torch.where(flow_max == 0, 1.0, flow_max)
+        normalized = (torch.cat([flows[:1], -flows[1:]]) / divisor + 1.0) / 2.0
         latents = self.cnn_encoder(normalized.to(dtype))
         weights = self.splat_weights(flows)
         return {

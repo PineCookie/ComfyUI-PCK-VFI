@@ -34,27 +34,43 @@ DOWNLOADABLE = {
     "gimmvfi_r_arb_lpips_fp32.safetensors": "897b892e7ee481f2e5c09e59661b645abbd6c9aba9c0c01346bbe31aa569e277",
 }
 DOWNLOAD_URL = "https://huggingface.co/Kijai/GIMM-VFI_safetensors/resolve/main/"
+GIMM_SIZE = 79_204_556
+
+
+def _checkpoint_chunks(url, size):
+    # Both official files are pinned by digest. Some mirrors omit Content-Length.
+    with requests.get(url, stream=True, timeout=60) as response:
+        response.raise_for_status()
+        if "text/html" in response.headers.get("Content-Type", "").lower():
+            raise ValueError("Received a web page instead of the checkpoint")
+        progress = comfy.utils.ProgressBar(size)
+        received = 0
+        for chunk in response.iter_content(1 << 20):
+            received += len(chunk)
+            if received > size:
+                raise ValueError("Unexpected checkpoint size")
+            progress.update(len(chunk))
+            yield chunk
+        if received != size:
+            raise ValueError("Incomplete checkpoint")
 
 
 def download_model(name):
-    path = os.path.join(folder_paths.get_folder_paths("gimm_vfi")[0], name)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    expected = DOWNLOADABLE[name]
+    path = Path(folder_paths.get_folder_paths("gimm_vfi")[0]) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
     logging.info(f"GIMM-VFI: downloading {name} to {path}")
     sha = hashlib.sha256()
-    part = path + ".part"
-    with requests.get(DOWNLOAD_URL + name, stream=True, timeout=60) as r:
-        r.raise_for_status()
-        pbar = comfy.utils.ProgressBar(int(r.headers.get("content-length", 0)) or None)
-        with open(part, "wb") as f:
-            for chunk in r.iter_content(1 << 20):
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        part = Path(tmp) / "weights.part"
+        with part.open("wb") as f:
+            for chunk in _checkpoint_chunks(DOWNLOAD_URL + name, GIMM_SIZE):
                 f.write(chunk)
                 sha.update(chunk)
-                pbar.update(len(chunk))
-    if sha.hexdigest() != DOWNLOADABLE[name]:
-        os.remove(part)
-        raise RuntimeError(f"GIMM-VFI: checksum mismatch for downloaded {name}, the file was discarded.")
-    os.replace(part, path)
-    return path
+        if sha.hexdigest() != expected:
+            raise RuntimeError(f"GIMM-VFI: checksum mismatch for downloaded {name}, the file was discarded.")
+        part.replace(path)
+    return str(path)
 
 
 def _load_model(model, sd):
@@ -157,7 +173,7 @@ class GIMMVFIInterpolate(io.ComfyNode):
                 io.Float.Input("flow_scale", default=1.0, min=0.1, max=1.0, step=0.05,
                                tooltip="Resolution scale used for motion estimation, frames are always synthesized at full resolution. Lower is much faster and lighter on memory for a small quality loss, e.g. 0.5 for 1080p. Lowered automatically when a frame pair would not fit in memory."),
                 io.Boolean.Input("torch_compile", default=False, advanced=True,
-                                 tooltip="Compile the model with torch.compile (needs Triton). About 25-30% faster, but the first run at each new resolution spends 30-90 s compiling, so it only pays off for long clips."),
+                                 tooltip="Compile with Triton for faster inference on long clips. Each new resolution requires compilation."),
             ],
             outputs=[
                 io.Image.Output(),
@@ -220,20 +236,10 @@ def _download_bim():
     logging.info("BiM-VFI: downloading the official checkpoint from Google Drive")
     data = bytearray()
     try:
-        with requests.get(BIM_URL, stream=True, timeout=60) as response:
-            response.raise_for_status()
-            if "text/html" in response.headers.get("Content-Type", "").lower():
-                raise ValueError("Google Drive returned a web page instead of the checkpoint")
-            progress = comfy.utils.ProgressBar(BIM_SIZE)
-            for chunk in response.iter_content(1 << 20):
-                if len(data) + len(chunk) > BIM_SIZE:
-                    raise ValueError("Unexpected checkpoint size")
-                data.extend(chunk)
-                progress.update(len(chunk))
-            if len(data) != BIM_SIZE:
-                raise ValueError("Incomplete checkpoint")
+        for chunk in _checkpoint_chunks(BIM_URL, BIM_SIZE):
+            data.extend(chunk)
     except (requests.RequestException, ValueError) as exc:
-        raise RuntimeError(f"BiM-VFI download failed ({exc}). Place the official {BIM_SOURCE} in "
+        raise RuntimeError(f"BiM-VFI download from Google Drive failed ({exc}). Place the official {BIM_SOURCE} in "
                            "models/interpolation/bim-vfi and retry.") from exc
     return data
 
@@ -299,7 +305,7 @@ class BiMVFIInterpolate(io.ComfyNode):
                 io.Int.Input("pyramid_levels", default=0, min=0, max=7, advanced=True,
                              tooltip="Coarse-to-fine levels used for motion estimation. 0 picks it from the frame height like the original: 5 below 1080p, 6 from 1080p, 7 from 2160p. More levels handle larger motion but are slower."),
                 io.Boolean.Input("torch_compile", default=False, advanced=True,
-                                 tooltip="Compile the model with torch.compile (needs Triton). About twice as fast per frame, but the first run at each new resolution or pyramid_levels value spends several minutes compiling, so it only pays off for long clips."),
+                                 tooltip="Compile with Triton for faster inference on long clips. Changing resolution or pyramid_levels triggers recompilation."),
                 io.Boolean.Input("cache_features", default=False, advanced=True,
                                  tooltip="Encode each frame once and reuse it for the next pair. Uses per-frame normalization, which can change brightness and motion. Most useful for long clips at 2x."),
             ],
